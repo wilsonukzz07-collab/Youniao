@@ -1,6 +1,14 @@
 # Financial news
 
-Search the latest BBC and Guardian business feeds by company or topic. The app shows up to five stories matching all query words, with headline matches first. Each card includes the original publisher link and, when available, a relevant sentence from the feed description and a publication date. No API key is required.
+Search BBC Business, Guardian Business, Financial Times Markets, Federal Reserve press releases and Google News RSS. No API key or paid service is required.
+
+Enter a topic, company name, or ticker such as `AAPL earnings`, `$NVDA`, or `BRK.B`. A built-in alias list matches common tickers to company names in either direction. Other symbols match text in the feed directly. For broader coverage of an unlisted ticker, search the company name. Google News searches the past 30 days. Other feeds cover their current entries.
+
+The app returns up to five stories. More keyword groups in the headline rank first, then newer publication times. Undated stories appear last within their relevance group. Duplicate links (including common tracking variants) and normalized headlines are collapsed. Cards link to the supplied article URL, which can redirect through Google News. A publisher excerpt appears when available. Feed failures are reported individually and available feeds still contribute results.
+
+## Update an existing deployment from an iPad
+
+Extract the ZIP in Files. In Safari open the connected GitHub repository on its deployed branch and choose **Add file → Upload files**. Select the five extracted files and commit at the repository root. Community Cloud picks up the commit at the existing app URL.
 
 ## Deploy from an iPad
 

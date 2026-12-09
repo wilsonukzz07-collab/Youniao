@@ -3,15 +3,31 @@ import argparse
 import re
 import sys
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from http.client import HTTPException
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 FEEDS = {
     "BBC Business": "https://feeds.bbci.co.uk/news/business/rss.xml",
     "The Guardian Business": "https://www.theguardian.com/business/rss",
+    "Financial Times Markets": "https://www.ft.com/markets?format=rss",
+    "Federal Reserve": "https://www.federalreserve.gov/feeds/press_all.xml",
+    "Google News": "https://news.google.com/rss/search",
 }
+
+# Each group can match either the ticker or the name used in headlines.
+COMPANIES = (
+    ("AAPL", "Apple"), ("MSFT", "Microsoft"), ("NVDA", "Nvidia"),
+    ("TSLA", "Tesla"), ("AMZN", "Amazon"), ("META", "Meta Platforms", "Meta"),
+    ("GOOGL", "GOOG", "Alphabet", "Google"), ("BRK.B", "BRK-B", "Berkshire Hathaway"),
+    ("JPM", "JPMorgan", "JPMorgan Chase"), ("NFLX", "Netflix"),
+    ("AMD", "Advanced Micro Devices"), ("TSM", "TSMC", "Taiwan Semiconductor"),
+)
 
 
 class PlainText(HTMLParser):
@@ -58,37 +74,95 @@ class Story:
     link: str
 
 
+def query_patterns(query):
+    """Build interchangeable name/ticker phrases and keep other terms mandatory."""
+    remaining = query
+    groups = []
+    google_terms = []
+    for names in COMPANIES:
+        alternatives = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
+        pattern = re.compile(r"(?<!\w)(?:" + alternatives + r")(?!\w)", re.I)
+        if pattern.search(remaining):
+            groups.append(pattern)
+            google_terms.append("(" + " OR ".join(f'"{name}"' for name in names) + ")")
+            remaining = pattern.sub(" ", remaining)
+    for token in dict.fromkeys(re.findall(r"\w+", remaining.casefold())):
+        groups.append(re.compile(r"(?<!\w)" + re.escape(token) + r"(?!\w)", re.I))
+        google_terms.append(token)
+    if not groups:
+        raise ValueError("Enter a company name, ticker or topic.")
+    if not any(term.startswith("(") for term in google_terms) and re.fullmatch(
+        r"\$?[A-Z]{1,5}(?:[.-][A-Z]{1,2})?", query.strip()
+    ):
+        google_terms.append("stock")
+    return groups, " ".join(google_terms)
+
+
+def published(date):
+    try:
+        parsed = parsedate_to_datetime(date)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return float("-inf")
+
+
+def canonical_link(link):
+    parts = urlsplit(link)
+    params = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+              if not k.lower().startswith("utm_") and k.lower() not in {"fbclid", "gclid"}]
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip("/"),
+                       urlencode(sorted(params)), ""))
+
+
 def search(query):
-    terms = words(query)
-    if not terms:
-        raise ValueError("Enter a company name or topic.")
+    patterns, google_query = query_patterns(query)
+    feeds = FEEDS.copy()
+    feeds["Google News"] += "?" + urlencode({
+        "q": google_query + " when:30d", "hl": "en-US", "gl": "US", "ceid": "US:en",
+    })
     results = []
     errors = []
-    for source, url in FEEDS.items():
-        try:
-            items = fetch(url)
-        except (OSError, HTTPException, ET.ParseError, ValueError) as error:
-            errors.append(f"{source} unavailable ({error})")
-            continue
-        for item in items:
-            title = clean(item.findtext("title"))
-            body = clean(item.findtext("description"))
-            link = (item.findtext("link") or "").strip()
-            if not title or not link.startswith(("https://", "http://")):
+    with ThreadPoolExecutor(max_workers=len(feeds)) as pool:
+        requests = {source: pool.submit(fetch, url) for source, url in feeds.items()}
+        for source, future in requests.items():
+            try:
+                items = future.result()
+            except (OSError, HTTPException, ET.ParseError, ValueError) as error:
+                errors.append(f"{source} unavailable ({error})")
                 continue
-            headline_hits = terms & words(title)
-            if not terms <= headline_hits | words(body):
-                continue
-            sentences = re.split(r"\n+|(?<=[.!?])\s+(?=[A-Z0-9])", body) if body else []
-            extract = max(sentences, key=lambda s: len(terms & words(s)), default="")
-            story = Story(title, extract, source, item.findtext("pubDate") or "", link)
-            results.append((len(headline_hits), story))
-    seen = set()
+            for item in items:
+                publisher = clean(item.findtext("source")) or source
+                title = clean(item.findtext("title"))
+                body = clean(item.findtext("description"))
+                if source == "Google News":
+                    title = title.removesuffix(" - " + publisher)
+                    # Google descriptions often list related headlines from other articles.
+                    body = ""
+                link = (item.findtext("link") or "").strip()
+                if not title or not link.startswith(("https://", "http://")):
+                    continue
+                if not all(p.search(title) or p.search(body) for p in patterns):
+                    continue
+                def hits(text):
+                    return sum(bool(pattern.search(text)) for pattern in patterns)
+
+                sentences = re.split(r"\n+|(?<=[.!?])\s+(?=[A-Z0-9])", body)
+                story = Story(title, max(sentences, key=hits), publisher,
+                              item.findtext("pubDate") or "", link)
+                results.append(((hits(title), published(story.date), source != "Google News"), story))
+    links = set()
+    headlines = set()
     stories = []
-    for _, story in sorted(results, key=lambda row: -row[0]):
-        if story.link in seen:
+    for _, story in sorted(results, key=lambda row: row[0], reverse=True):
+        link = canonical_link(story.link)
+        headline = tuple(re.findall(r"\w+", story.title.casefold()))
+        duplicate = link in links or headline in headlines
+        links.add(link)
+        headlines.add(headline)
+        if duplicate:
             continue
-        seen.add(story.link)
         stories.append(story)
         if len(stories) == 5:
             break

@@ -5,15 +5,15 @@ from financial_news import FEEDS, search, words
 
 st.set_page_config(page_title="Financial news", layout="centered")
 st.title("Financial news")
-st.caption("Search recent BBC and Guardian business stories. Each match contains all your keywords.")
+st.caption("Search BBC Business, The Guardian, Financial Times Markets, the Federal Reserve and Google News.")
 
 with st.form("news_search"):
-    query = st.text_input("Company or topic", placeholder="e.g. interest rates")
+    query = st.text_input("Company, ticker or topic", placeholder="e.g. AAPL earnings or interest rates")
     submitted = st.form_submit_button("Search", type="primary")
 
 if submitted:
     if not words(query):
-        st.info("Enter a company name or topic.")
+        st.info("Enter a company name, ticker or topic.")
     else:
         with st.spinner("Checking the latest business feeds…"):
             stories, errors = search(query)
@@ -21,7 +21,7 @@ if submitted:
             st.warning(error)
         if not stories:
             if len(errors) == len(FEEDS):
-                st.error("Both publishers are unavailable. Try again later.")
+                st.error("All news feeds are unavailable. Try again later.")
             else:
                 st.info("No matching stories in the available feeds. Try fewer keywords.")
         for story in stories:
